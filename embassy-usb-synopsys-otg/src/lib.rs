@@ -505,11 +505,27 @@ where
             .sum()
     }
 
-    pub(crate) fn ep_fifo_size_out(&self) -> u16 {
-        (0..self.endpoint_count())
-            .filter_map(|i| self.ep_alloc_get(Direction::Out, i))
-            .map(|ep| ep.fifo_size_words)
-            .sum()
+    pub(crate) fn rx_fifo_size_words(&self, pending_out_pkt_words: Option<u16>) -> u16 {
+        let mut out_sum = 0u16;
+        let mut max_out_pkt = 0u16;
+        for i in 0..self.endpoint_count() {
+            if let Some(ep) = self.ep_alloc_get(Direction::Out, i) {
+                out_sum += ep.fifo_size_words;
+                max_out_pkt = max_out_pkt.max(ep.fifo_size_words);
+            }
+        }
+        if let Some(pending) = pending_out_pkt_words {
+            out_sum += pending;
+            max_out_pkt = max_out_pkt.max(pending);
+        }
+
+        // Shared RX FIFO overhead per Synopsys DWC2 spec:
+        // - 10 words for SETUP packets and status
+        // - 2 * endpoint_count + 2 words for transfer-complete/status queue and Global OUT NAK
+        // - max_out_pkt + 1 extra packet margin so back-to-back OUT packets don't stall
+        let overhead = 10 + 2 * self.endpoint_count() as u16 + 2;
+        let extra_pkt = if max_out_pkt > 0 { max_out_pkt + 1 } else { 0 };
+        overhead + out_sum + extra_pkt
     }
 
     pub(crate) fn ep_irq_mask_in(&self) -> u16 {
@@ -728,11 +744,7 @@ where
         }
     }
 
-    /// Returns the total amount of words (u32) allocated in dedicated FIFO.
-    fn allocated_fifo_words(&self) -> u16 {
-        let st = &self.instance.state;
-        self.instance.extra_rx_fifo_words + st.ep_fifo_size_out() + st.ep_fifo_size_in()
-    }
+    /// Creates a new driver instance.
 
     /// Creates an [`Endpoint`] with the given parameters.
     fn alloc_endpoint<D: Dir>(
@@ -761,19 +773,23 @@ where
             }
         };
 
-        let fifo_size_words = match D::dir() {
-            Direction::Out => (max_packet_size + 3) / 4,
+        let st = &self.instance.state;
+        let dir = D::dir();
+        let fifo_size_words = match dir {
+            Direction::Out => max_packet_size.div_ceil(4),
             // Hardware enforces a minimum dedicated TX FIFO size (`INEPTXFD`).
-            Direction::In => u16::max((max_packet_size + 3) / 4, self.instance.tx_fifo_min_words),
+            Direction::In => u16::max(max_packet_size.div_ceil(4), self.instance.tx_fifo_min_words),
         };
 
-        if fifo_size_words + self.allocated_fifo_words() > self.instance.fifo_depth_words {
+        let projected_fifo_words = match dir {
+            Direction::Out => st.rx_fifo_size_words(Some(fifo_size_words)) + st.ep_fifo_size_in(),
+            Direction::In => st.rx_fifo_size_words(None) + st.ep_fifo_size_in() + fifo_size_words,
+        };
+        if projected_fifo_words > self.instance.fifo_depth_words {
             error!("Not enough FIFO capacity");
             return Err(EndpointAllocError);
         }
 
-        let dir = D::dir();
-        let st = &self.instance.state;
         let endpoint_count = st.endpoint_count();
         let tx_fifo_count = self.instance.tx_fifo_count;
 
@@ -1498,7 +1514,7 @@ where
         // handler COULD interrupt us here and do FIFO operations, so ensure
         // the interrupt does not occur.
         st.mutex.lock(|| {
-            let rx_fifo_size_words = self.instance.extra_rx_fifo_words + st.ep_fifo_size_out();
+            let rx_fifo_size_words = st.rx_fifo_size_words(None);
             trace!("configuring rx fifo size={}", rx_fifo_size_words);
 
             regs.grxfsiz().modify(|w| w.set_rxfd(rx_fifo_size_words));
@@ -2837,6 +2853,27 @@ fn ep0_mpsiz(max_packet_size: u16) -> u16 {
     }
 }
 
+/// Derives the Synopsys OTG `GUSBCFG.TRDT` turnaround time from PHY speed and AHB clock frequency.
+pub fn calculate_trdt(speed: vals::Dspd, ahb_freq: u32) -> u8 {
+    match speed {
+        vals::Dspd::HIGH_SPEED => {
+            assert!(ahb_freq >= 30_000_000, "AHB frequency is too low");
+            0x9
+        }
+        vals::Dspd::FULL_SPEED_EXTERNAL | vals::Dspd::FULL_SPEED_INTERNAL => {
+            assert!(ahb_freq >= 14_200_000, "AHB frequency is too low");
+            // Derived from Synopsys turnaround requirement: ceil(5 * 48 MHz / AHB_freq) - 2,
+            // floored at 6 (and 7 below 32 MHz per RM0090 / RM0431).
+            let trdt = (5 * 48_000_000u64)
+                .div_ceil(ahb_freq as u64)
+                .saturating_sub(2)
+                .clamp(6, 0xF) as u8;
+            if ahb_freq < 32_000_000 { trdt.max(7) } else { trdt }
+        }
+        _ => unimplemented!(),
+    }
+}
+
 /// Hardware-dependent USB IP configuration.
 pub struct OtgInstance<'d, M = CriticalSectionRawMutex>
 where
@@ -2850,8 +2887,6 @@ where
     pub fifo_depth_words: u16,
     /// The PHY type.
     pub phy_type: PhyType,
-    /// Extra RX FIFO words needed by some implementations.
-    pub extra_rx_fifo_words: u16,
     /// Number of TX FIFOs.
     ///
     /// This value can be less than [`State::endpoint_count`].
@@ -2876,7 +2911,6 @@ where
             state: self.state.clone(),
             fifo_depth_words: self.fifo_depth_words,
             phy_type: self.phy_type,
-            extra_rx_fifo_words: self.extra_rx_fifo_words,
             tx_fifo_count: self.tx_fifo_count,
             tx_fifo_min_words: self.tx_fifo_min_words,
             hclk_gating: self.hclk_gating,
@@ -2897,7 +2931,6 @@ mod tests {
             state,
             fifo_depth_words: 320,
             phy_type: PhyType::InternalFullSpeed,
-            extra_rx_fifo_words: 30,
             tx_fifo_count: 4,
             tx_fifo_min_words: 16,
             hclk_gating: false,
@@ -3034,5 +3067,32 @@ mod tests {
                 ))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn derived_rx_fifo_and_trdt_match_expectations() {
+        let storage = StateStorage::<9>::new(CriticalSectionRawMutex::new());
+        let mut buf = [0; 1024];
+        let mut inst = instance(storage.as_state());
+        inst.phy_type = PhyType::InternalHighSpeed;
+        inst.fifo_depth_words = 1024;
+        inst.tx_fifo_count = 9;
+        let mut hs_driver = Driver::new(&mut buf, inst, Config::default());
+        hs_driver
+            .alloc_endpoint_out(&EndpointConfig::new(
+                None,
+                EndpointType::Bulk,
+                512,
+                EndpointInterval::NONE,
+            ))
+            .unwrap();
+        // Overhead (10 + 2*9 + 2 = 30) + OUT sum (128) + extra HS packet margin (129) = 287 words.
+        assert_eq!(hs_driver.instance.state.rx_fifo_size_words(None), 287);
+
+        assert_eq!(calculate_trdt(vals::Dspd::HIGH_SPEED, 30_000_000), 0x9);
+        assert_eq!(calculate_trdt(vals::Dspd::FULL_SPEED_INTERNAL, 14_200_000), 0xF);
+        assert_eq!(calculate_trdt(vals::Dspd::FULL_SPEED_INTERNAL, 16_000_000), 0xD);
+        assert_eq!(calculate_trdt(vals::Dspd::FULL_SPEED_INTERNAL, 24_000_000), 0x8);
+        assert_eq!(calculate_trdt(vals::Dspd::FULL_SPEED_INTERNAL, 48_000_000), 0x6);
     }
 }

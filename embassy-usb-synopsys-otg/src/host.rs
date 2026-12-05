@@ -172,8 +172,8 @@ where
     pub regs: Otg,
     /// Shared host driver state from [`HostState::as_host_state`].
     pub state: HostState<'d, M>,
-    /// FIFO depth in words.
-    pub fifo_depth_words: u16,
+    /// Precomputed `(rx_words, non_periodic_tx_words, periodic_tx_words)` FIFO partition.
+    pub fifo_sizes: (u16, u16, u16),
     /// The PHY type.
     pub phy_type: PhyType,
 }
@@ -186,7 +186,7 @@ where
         Self {
             regs: self.regs,
             state: self.state.clone(),
-            fifo_depth_words: self.fifo_depth_words,
+            fifo_sizes: self.fifo_sizes,
             phy_type: self.phy_type,
         }
     }
@@ -611,14 +611,7 @@ where
             w.set_fslspcs(if self.instance.phy_type.high_speed() { 0 } else { 1 });
         });
 
-        // Configure FIFO sizes for host mode:
-        // RX FIFO: half of total
-        // Non-periodic TX FIFO: quarter
-        // Periodic TX FIFO: quarter
-        let total = self.instance.fifo_depth_words;
-        let rx_size = total / 2;
-        let nptx_size = total / 4;
-        let ptx_size = total - rx_size - nptx_size;
+        let (rx_size, nptx_size, ptx_size) = self.instance.fifo_sizes;
 
         self.instance.state.mutex.lock(|| {
             r.grxfsiz().modify(|w| w.set_rxfd(rx_size));
@@ -673,6 +666,28 @@ where
             w.set_gint(true);
         });
     }
+}
+
+/// Derives `(rx_words, non_periodic_tx_words, periodic_tx_words)` from controller FIFO depth,
+/// link speed, and channel count.
+pub const fn host_fifo_sizes(total: u16, high_speed: bool, channel_count: usize) -> (u16, u16, u16) {
+    let pkt_words: u16 = if high_speed { 128 } else { 16 };
+    let rx_min = (pkt_words + 1) + channel_count as u16 + 8;
+    let nptx_min = pkt_words + 4;
+    let ptx_min = if high_speed { 256 + 4 } else { 16 + 4 };
+    let min_sum = rx_min + nptx_min + ptx_min;
+
+    if total <= min_sum {
+        let rx = total / 2;
+        let nptx = total / 4;
+        return (rx, nptx, total - rx - nptx);
+    }
+
+    let spare = total - min_sum;
+    let rx = rx_min + spare / 2;
+    let nptx = nptx_min + spare / 4;
+    let ptx = total - rx - nptx;
+    (rx, nptx, ptx)
 }
 
 /// Pipe allocator handle for [`OtgHost`].
@@ -1900,10 +1915,12 @@ mod tests {
     use super::*;
 
     fn host_instance<'d>(state: HostState<'d>, phy_type: PhyType) -> OtgHostInstance<'d> {
+        let total = if phy_type.high_speed() { 1024 } else { 320 };
+        let fifo_sizes = host_fifo_sizes(total, phy_type.high_speed(), state.channel_count());
         OtgHostInstance {
             regs: unsafe { Otg::from_ptr(core::ptr::null_mut()) },
             state,
-            fifo_depth_words: if phy_type.high_speed() { 1024 } else { 320 },
+            fifo_sizes,
             phy_type,
         }
     }
@@ -1938,5 +1955,17 @@ mod tests {
         assert_eq!(hs_host.max_speed(), Some(Speed::High));
         let hs_alloc = hs_host.allocator();
         core::mem::forget(hs_alloc.alloc_pipe::<pipe::Bulk, pipe::In>(1, &bulk_512, None).unwrap());
+    }
+
+    #[test]
+    fn host_fifo_partition_scales_with_speed_and_depth() {
+        const FS: (u16, u16, u16) = host_fifo_sizes(320, false, 8);
+        assert_eq!(FS.0 + FS.1 + FS.2, 320);
+        assert!(FS.0 >= 128 && FS.1 >= 64 && FS.2 >= 64);
+
+        const HS: (u16, u16, u16) = host_fifo_sizes(1024, true, 16);
+        assert_eq!(HS.0 + HS.1 + HS.2, 1024);
+        // Periodic TX FIFO exceeds a single 1024-byte (256-word) HS periodic packet.
+        assert!(HS.2 > 256);
     }
 }

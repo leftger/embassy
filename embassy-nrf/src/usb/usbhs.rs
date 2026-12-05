@@ -26,8 +26,6 @@ use crate::interrupt::typelevel::Interrupt;
 use crate::{interrupt, pac};
 
 const MAX_EP_COUNT: usize = 16;
-// USB-HS needs more FIFO space.
-const RX_FIFO_EXTRA_SIZE_WORDS: u16 = 256;
 const FIFO_DEPTH_WORDS: u16 = 3040;
 
 static BUS_WAKER: AtomicWaker = AtomicWaker::new();
@@ -70,7 +68,6 @@ impl<'d, V: VbusDetect> Driver<'d, V> {
             tx_fifo_count: MAX_EP_COUNT as u8,
             tx_fifo_min_words: 16,
             phy_type: PhyType::InternalHighSpeed,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
             hclk_gating: false,
             calculate_trdt_fn: calculate_trdt,
         };
@@ -357,27 +354,7 @@ fn current_hclk() -> u32 {
 }
 
 fn calculate_trdt(speed: Dspd) -> u8 {
-    let ahb_freq = current_hclk();
-    match speed {
-        Dspd::HIGH_SPEED => {
-            assert!(ahb_freq >= 30_000_000, "AHB frequency is too low for USBHS");
-            0x9
-        }
-        Dspd::FULL_SPEED_EXTERNAL | Dspd::FULL_SPEED_INTERNAL => match ahb_freq {
-            0..=14_199_999 => panic!("AHB frequency is too low"),
-            14_200_000..=14_999_999 => 0xF,
-            15_000_000..=15_999_999 => 0xE,
-            16_000_000..=17_199_999 => 0xD,
-            17_200_000..=18_499_999 => 0xC,
-            18_500_000..=19_999_999 => 0xB,
-            20_000_000..=21_799_999 => 0xA,
-            21_800_000..=23_999_999 => 0x9,
-            24_000_000..=27_499_999 => 0x8,
-            27_500_000..=31_999_999 => 0x7,
-            32_000_000..=u32::MAX => 0x6,
-        },
-        _ => unimplemented!(),
-    }
+    embassy_usb_synopsys_otg::calculate_trdt(speed, current_hclk())
 }
 
 fn busy_wait_us(us: u32) {

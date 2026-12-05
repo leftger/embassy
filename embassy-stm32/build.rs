@@ -3261,7 +3261,6 @@ fn main() {
                 let fifo_depth_words = otg.ram_words;
                 let tx_fifo_count = otg.tx_fifo_count;
                 let tx_fifo_min_words = otg.tx_fifo_min_words;
-                let rx_fifo_margin_words = otg.rx_fifo_margin_words;
                 quote! {
                     #[allow(dead_code)]
                     pub(crate) const HIGH_SPEED: bool = #high_speed;
@@ -3273,8 +3272,6 @@ fn main() {
                     pub(crate) const TX_FIFO_COUNT: u8 = #tx_fifo_count;
                     #[allow(dead_code)]
                     pub(crate) const TX_FIFO_MIN_WORDS: u16 = #tx_fifo_min_words;
-                    #[allow(dead_code)]
-                    pub(crate) const RX_FIFO_MARGIN_WORDS: u16 = #rx_fifo_margin_words;
                 }
             }
             UsbKind::Pma(pma) => {

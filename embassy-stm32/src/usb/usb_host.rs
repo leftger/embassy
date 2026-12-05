@@ -101,14 +101,14 @@ const EP_COUNT: usize = crate::peripherals::USB::HOST_CHANNEL_COUNT;
 const USBRAM_SIZE: usize = crate::peripherals::USB::USBRAM_SIZE;
 const USBRAM_ALIGN: usize = crate::peripherals::USB::USBRAM_ALIGN;
 
-/// Endpoint buffer memory is allocated in fixed-size blocks tracked by the
-/// `HostState::used_blocks` bitmap, so it can be reclaimed on pipe drop. 64
-/// bytes is the full-speed maximum packet size and keeps the bitmap within a
-/// single `u32` for every supported USBRAM size (≤ 2048 bytes).
-const USBRAM_BLOCK_SIZE: usize = 64;
 /// First byte of endpoint buffer memory, after the BTABLE (EP_COUNT * 8 bytes).
 const USBRAM_BUFFER_BASE: usize = EP_COUNT * 8;
-/// Number of allocatable endpoint buffer blocks.
+/// Endpoint buffer block size derived at compile time so the entire buffer area
+/// fits in a single `u32` bitmap for any `USBRAM_SIZE`, aligned to `USBRAM_ALIGN`.
+const USBRAM_BLOCK_SIZE: usize = (USBRAM_SIZE - USBRAM_BUFFER_BASE)
+    .div_ceil(32)
+    .next_multiple_of(USBRAM_ALIGN);
+/// Number of allocatable endpoint buffer blocks (`<= 32`).
 const USBRAM_NUM_BLOCKS: usize = (USBRAM_SIZE - USBRAM_BUFFER_BASE) / USBRAM_BLOCK_SIZE;
 
 const NEW_AW: AtomicWaker = AtomicWaker::new();
@@ -804,10 +804,11 @@ fn blocks_for(len: u16) -> usize {
 
 /// Allocate `len` bytes of endpoint buffer memory, returning its byte address.
 ///
-/// Memory is tracked as a bitmap of fixed-size blocks so it can be reclaimed on
-/// pipe drop (see [`free_channel_mem`]). The allocation spans `blocks_for(len)`
-/// contiguous free blocks, found first-fit under a critical section so
-/// concurrent allocations from copies of the allocator can't clobber each other.
+/// Memory is tracked as a single `u32` bitmap of compile-time-sized blocks so
+/// it can be reclaimed on pipe drop (see [`free_channel_mem`]). The allocation
+/// spans `blocks_for(len)` contiguous free blocks, found first-fit under a
+/// critical section so concurrent allocations from copies of the allocator can't
+/// clobber each other.
 fn alloc_channel_mem(state: &HostState, len: u16) -> Result<u16, ()> {
     assert!(len as usize % USBRAM_ALIGN == 0);
     let blocks = blocks_for(len);
@@ -815,7 +816,7 @@ fn alloc_channel_mem(state: &HostState, len: u16) -> Result<u16, ()> {
         error!("Endpoint memory request too large");
         return Err(());
     }
-    let run = (1u32 << blocks) - 1;
+    let run = u32::MAX >> (32 - blocks);
     critical_section::with(|_| {
         let used = state.used_blocks.load(Ordering::Relaxed);
         for start in 0..=(USBRAM_NUM_BLOCKS - blocks) {
@@ -834,7 +835,7 @@ fn alloc_channel_mem(state: &HostState, len: u16) -> Result<u16, ()> {
 fn free_channel_mem(state: &HostState, addr: u16, len: u16) {
     let blocks = blocks_for(len);
     let start = (addr as usize - USBRAM_BUFFER_BASE) / USBRAM_BLOCK_SIZE;
-    let mask = ((1u32 << blocks) - 1) << start;
+    let mask = (u32::MAX >> (32 - blocks)) << start;
     critical_section::with(|_| {
         let used = state.used_blocks.load(Ordering::Relaxed);
         state.used_blocks.store(used & !mask, Ordering::Relaxed);

@@ -69,8 +69,6 @@ macro_rules! config_ulpi_pins {
     };
 }
 
-/// Margin words reserved in the RX FIFO is provided per-instance via `T::RX_FIFO_MARGIN_WORDS`.
-
 /// VBUS detection strategy for [`Driver`].
 ///
 /// Defaults to `()`, which assumes VBUS is always present with zero runtime or code-size overhead.
@@ -264,7 +262,6 @@ impl<'d, T: Instance> Driver<'d, T, ()> {
             fifo_depth_words: T::FIFO_DEPTH_WORDS,
             tx_fifo_count: T::TX_FIFO_COUNT,
             tx_fifo_min_words: T::TX_FIFO_MIN_WORDS,
-            extra_rx_fifo_words: T::RX_FIFO_MARGIN_WORDS,
             phy_type,
             hclk_gating: true,
             calculate_trdt_fn: calculate_trdt::<T>,
@@ -750,7 +747,6 @@ pub(super) trait SealedInstance {
     const FIFO_DEPTH_WORDS: u16;
     const TX_FIFO_COUNT: u8;
     const TX_FIFO_MIN_WORDS: u16;
-    const RX_FIFO_MARGIN_WORDS: u16;
 
     fn regs() -> Otg;
     fn state() -> State<'static>;
@@ -871,7 +867,6 @@ macro_rules! impl_otg_instance {
             const FIFO_DEPTH_WORDS: u16 = crate::peripherals::$inst::FIFO_DEPTH_WORDS;
             const TX_FIFO_COUNT: u8 = crate::peripherals::$inst::TX_FIFO_COUNT;
             const TX_FIFO_MIN_WORDS: u16 = crate::peripherals::$inst::TX_FIFO_MIN_WORDS;
-            const RX_FIFO_MARGIN_WORDS: u16 = crate::peripherals::$inst::RX_FIFO_MARGIN_WORDS;
 
             fn regs() -> Otg {
                 unsafe { Otg::from_ptr(crate::pac::$inst.as_ptr()) }
@@ -986,7 +981,8 @@ mod host_impl {
 
     use embassy_usb_synopsys_otg::PhyType;
     use embassy_usb_synopsys_otg::host::{
-        HostState, OtgHost as OtgHostDriver, OtgHostInstance, on_host_interrupt as on_host_interrupt_impl,
+        HostState, OtgHost as OtgHostDriver, OtgHostInstance, host_fifo_sizes,
+        on_host_interrupt as on_host_interrupt_impl,
     };
 
     use super::*;
@@ -994,12 +990,26 @@ mod host_impl {
     /// Per-instance host state, analogous to `SealedInstance::state()` for device mode.
     #[allow(private_bounds)]
     pub(super) trait SealedHostInstance: Instance {
+        const HOST_FIFO_FS: (u16, u16, u16);
+        const HOST_FIFO_HS: (u16, u16, u16);
+
         fn host_state() -> HostState<'static>;
     }
 
     macro_rules! impl_otg_host_instance {
         ($inst:ident) => {
             impl SealedHostInstance for crate::peripherals::$inst {
+                const HOST_FIFO_FS: (u16, u16, u16) = host_fifo_sizes(
+                    crate::peripherals::$inst::FIFO_DEPTH_WORDS,
+                    false,
+                    crate::peripherals::$inst::HOST_CHANNEL_COUNT,
+                );
+                const HOST_FIFO_HS: (u16, u16, u16) = host_fifo_sizes(
+                    crate::peripherals::$inst::FIFO_DEPTH_WORDS,
+                    true,
+                    crate::peripherals::$inst::HOST_CHANNEL_COUNT,
+                );
+
                 fn host_state() -> HostState<'static> {
                     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
                     use embassy_usb_synopsys_otg::host::HostStateStorage;
@@ -1065,7 +1075,11 @@ mod host_impl {
             let instance = OtgHostInstance {
                 regs: T::regs(),
                 state: T::host_state(),
-                fifo_depth_words: T::FIFO_DEPTH_WORDS,
+                fifo_sizes: if phy_type.high_speed() {
+                    T::HOST_FIFO_HS
+                } else {
+                    T::HOST_FIFO_FS
+                },
                 phy_type,
             };
 
@@ -1206,32 +1220,9 @@ mod host_impl {
 pub use host_impl::*;
 
 fn calculate_trdt<T: Instance>(speed: Dspd) -> u8 {
-    let ahb_freq = T::bus_frequency().0;
-    match speed {
-        Dspd::HIGH_SPEED => {
-            // From RM0431 (F72xx), RM0090 (F429), RM0390 (F446)
-            if ahb_freq >= 30_000_000 || cfg!(stm32h7rs) {
-                0x9
-            } else {
-                panic!("AHB frequency is too low")
-            }
-        }
-        Dspd::FULL_SPEED_EXTERNAL | Dspd::FULL_SPEED_INTERNAL => {
-            // From RM0431 (F72xx), RM0090 (F429)
-            match ahb_freq {
-                0..=14_199_999 => panic!("AHB frequency is too low"),
-                14_200_000..=14_999_999 => 0xF,
-                15_000_000..=15_999_999 => 0xE,
-                16_000_000..=17_199_999 => 0xD,
-                17_200_000..=18_499_999 => 0xC,
-                18_500_000..=19_999_999 => 0xB,
-                20_000_000..=21_799_999 => 0xA,
-                21_800_000..=23_999_999 => 0x9,
-                24_000_000..=27_499_999 => 0x8,
-                27_500_000..=31_999_999 => 0x7, // 27.7..32 in code from CubeIDE
-                32_000_000..=u32::MAX => 0x6,
-            }
-        }
-        _ => unimplemented!(),
+    // H7RS integrated UTMI+ PHY runs with `TRDT = 0x9` even below 30 MHz AHB.
+    if cfg!(stm32h7rs) && speed == Dspd::HIGH_SPEED {
+        return 0x9;
     }
+    embassy_usb_synopsys_otg::calculate_trdt(speed, T::bus_frequency().0)
 }
