@@ -10,7 +10,7 @@ use quote::{format_ident, quote};
 use stm32_metapac::metadata::ir::{BitOffset, BlockItemInner};
 use stm32_metapac::metadata::{
     ALL_CHIPS, ALL_PERIPHERAL_VERSIONS, METADATA, MemoryRegion, MemoryRegionKind, Peripheral, PeripheralRccKernelClock,
-    PeripheralRccMux, PeripheralRccRegister, PeripheralRegisters, PowerModeKind, TempCalibration,
+    PeripheralRccMux, PeripheralRccRegister, PeripheralRegisters, PowerModeKind, TempCalibration, UsbKind, UsbSpeed,
 };
 
 fn single_digit(s: &str, prefix: &str) -> bool {
@@ -2260,6 +2260,7 @@ fn main() {
     // On some families the USB DM/DP signals are present as alternate functions,
     // on other as additional functions where GPIO should be left in Analog mode.
     cfgs.declare("usb_alternate_function");
+    cfgs.declare("usb_double_buffer");
 
     for (p, regs) in &peripheral_list {
         let mut adc_pairs: BTreeMap<u8, (Option<Ident>, Option<Ident>)> = BTreeMap::new();
@@ -3251,6 +3252,68 @@ fn main() {
                 PowerModeKind::UltraDeepstop => cfgs.enable_all(&["power_ultra_deepstop", "power_stop2"]),
             }
         }
+    }
+
+    for (p, _) in &peripheral_list {
+        let Some(usb) = &p.usb else {
+            continue;
+        };
+        let pname = format_ident!("{}", p.name);
+        let endpoint_count = usb.device_endpoints as usize;
+        let host_channel_count = usb.host_channels as usize;
+        let max_packet_size = usb.max_packet_size;
+
+        let kind_consts = match usb.kind {
+            UsbKind::Otg => {
+                let high_speed = matches!(usb.speed, UsbSpeed::High);
+                let fifo_depth_words = usb.ram_words.expect("OTG peripheral missing ram_words");
+                let tx_fifo_count = usb.tx_fifo_count.expect("OTG peripheral missing tx_fifo_count");
+                let tx_fifo_min_words = usb.tx_fifo_min_words.expect("OTG peripheral missing tx_fifo_min_words");
+                let rx_fifo_margin_words = usb
+                    .rx_fifo_margin_words
+                    .expect("OTG peripheral missing rx_fifo_margin_words");
+                quote! {
+                    #[allow(dead_code)]
+                    pub(crate) const HIGH_SPEED: bool = #high_speed;
+                    #[allow(dead_code)]
+                    pub(crate) const FIFO_DEPTH_WORDS: u16 = #fifo_depth_words;
+                    #[allow(dead_code)]
+                    pub(crate) const TX_FIFO_COUNT: u8 = #tx_fifo_count;
+                    #[allow(dead_code)]
+                    pub(crate) const TX_FIFO_MIN_WORDS: u16 = #tx_fifo_min_words;
+                    #[allow(dead_code)]
+                    pub(crate) const RX_FIFO_MARGIN_WORDS: u16 = #rx_fifo_margin_words;
+                }
+            }
+            UsbKind::Pma => {
+                let usbram_size = usb.ram_bytes.expect("PMA peripheral missing ram_bytes") as usize;
+                let usbram_align = usb.pma_granularity.expect("PMA peripheral missing pma_granularity") as usize;
+                let double_buffer = usb.double_buffer;
+                if double_buffer {
+                    cfgs.enable("usb_double_buffer");
+                }
+                quote! {
+                    #[allow(dead_code)]
+                    pub(crate) const USBRAM_SIZE: usize = #usbram_size;
+                    #[allow(dead_code)]
+                    pub(crate) const USBRAM_ALIGN: usize = #usbram_align;
+                    #[allow(dead_code)]
+                    pub(crate) const DOUBLE_BUFFER: bool = #double_buffer;
+                }
+            }
+        };
+
+        g.extend(quote! {
+            impl peripherals::#pname {
+                #[allow(dead_code)]
+                pub(crate) const ENDPOINT_COUNT: usize = #endpoint_count;
+                #[allow(dead_code)]
+                pub(crate) const HOST_CHANNEL_COUNT: usize = #host_channel_count;
+                #[allow(dead_code)]
+                pub(crate) const MAX_PACKET_SIZE: u16 = #max_packet_size;
+                #kind_consts
+            }
+        });
     }
 
     g.extend(dfsdm_codegen::gen_shapes());
