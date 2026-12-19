@@ -6,4 +6,7 @@ mod ll_version;
 
 #[cfg(feature = "wba-ble")]
 #[allow(unused_imports)]
-pub use ll_sys_startup::{init_ble_stack, reset_ble_stack};
+pub use ll_sys_startup::{
+    BleStackBufferStorage, BleStackBuffers, BleStackConfig, ble_options, init_ble_stack, init_ble_stack_with_config,
+    reset_ble_stack,
+};

@@ -52,6 +52,8 @@ pub struct GapInitParams {
     pub io_capability: IoCapability,
     /// Security parameters
     pub security: SecurityParams,
+    /// Additional GAP service record number written to `GAP_ADD_REC_NBR` (default `0x03`).
+    pub gap_additional_record_number: u8,
     /// When true, skip `aci_gap_set_authentication_requirement` in GAP init so the
     /// application can configure auth exactly once via
     /// [`SecurityManager`](crate::bluetooth::security::SecurityManager).
@@ -138,6 +140,7 @@ impl Default for GapInitParams {
             phy_prefs: PhyPrefs::default(),
             io_capability: IoCapability::NoInputNoOutput,
             security: SecurityParams::default(),
+            gap_additional_record_number: 0x03,
             skip_authentication_setup: false,
         }
     }
@@ -168,7 +171,10 @@ pub async fn init_gap_and_hal(
     params: &mut GapInitParams,
 ) -> Result<GapHandles, BleError> {
     // 1. Write additional GAP service record number (for Device Info service, etc.)
-    let _ = AciWriteConfigData::try_new(ConfigDataOffset::GapAdditionalRecordNumber, &[0x03])
+    let _ = AciWriteConfigData::try_new(
+        ConfigDataOffset::GapAdditionalRecordNumber,
+        &[params.gap_additional_record_number],
+    )
         .unwrap()
         .exec(controller)
         .await

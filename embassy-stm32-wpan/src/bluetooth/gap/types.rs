@@ -106,6 +106,20 @@ pub struct AdvParams {
     /// Default: 0x07 (all channels)
     pub channel_map: u8,
 
+    /// Preferred minimum peripheral connection interval in units of 1.25ms
+    /// (`0x0006..=0x0C80`, or `0xFFFF` for no specific minimum).
+    ///
+    /// Passed to `aci_gap_set_discoverable`. Both `conn_interval_min` and
+    /// `conn_interval_max` must either be `None` (omitted) or `Some`.
+    pub conn_interval_min: Option<u16>,
+
+    /// Preferred maximum peripheral connection interval in units of 1.25ms
+    /// (`0x0006..=0x0C80`, or `0xFFFF` for no specific maximum).
+    ///
+    /// Passed to `aci_gap_set_discoverable`. Both `conn_interval_min` and
+    /// `conn_interval_max` must either be `None` (omitted) or `Some`.
+    pub conn_interval_max: Option<u16>,
+
     /// Use `aci_gap_set_undirected_connectable` + `aci_gap_update_adv_data` instead of
     /// `aci_gap_set_discoverable` (required for ST controller privacy + RPA advertising).
     pub privacy_undirected: bool,
@@ -122,6 +136,8 @@ impl Default for AdvParams {
             filter_policy: AdvFilterPolicy::All,
             peer_addr: None,
             channel_map: 0x07, // All channels
+            conn_interval_min: None,
+            conn_interval_max: None,
             privacy_undirected: false,
         }
     }

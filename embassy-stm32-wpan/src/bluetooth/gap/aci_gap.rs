@@ -52,6 +52,8 @@ pub const ADV_DIRECT_IND_LOW_DUTY: u8 = 0x04; // Connectable directed low duty c
 /// - `filter_policy`: Advertising filter policy
 /// - `local_name`: Device name bytes to include in advertising
 /// - `service_uuid_bytes`: Raw bytes of 16-bit service UUIDs (little-endian)
+/// - `slave_conn_interval_min/max`: Optional preferred peripheral connection interval bounds in units of 1.25ms
+///   (`0x0006..=0x0C80`, or `0xFFFF`). Both must be `None` (omitted) or both `Some`.
 ///
 #[allow(clippy::too_many_arguments)]
 pub async fn set_discoverable(
@@ -63,8 +65,22 @@ pub async fn set_discoverable(
     filter_policy: u8,
     local_name: Option<&[u8]>,
     service_uuid_bytes: Option<&[u8]>,
+    slave_conn_interval_min: Option<u16>,
+    slave_conn_interval_max: Option<u16>,
 ) -> Result<(), BleError> {
     trace!("set_discoverable: preparing to call ACI_GAP_SET_DISCOVERABLE");
+
+    let (conn_min, conn_max) = match (slave_conn_interval_min, slave_conn_interval_max) {
+        (None, None) => (
+            stm32wb_hci::aci::durations::PreferredConnInterval::OMITTED,
+            stm32wb_hci::aci::durations::PreferredConnInterval::OMITTED,
+        ),
+        (Some(min), Some(max)) => (
+            stm32wb_hci::aci::durations::PreferredConnInterval::from_units(min).ok_or(BleError::InvalidParameter)?,
+            stm32wb_hci::aci::durations::PreferredConnInterval::from_units(max).ok_or(BleError::InvalidParameter)?,
+        ),
+        _ => return Err(BleError::InvalidParameter),
+    };
 
     let cmd = GapSetDiscoverable::try_new(
         AdvertisingType::try_from(adv_type).map_err(|_| BleError::InvalidParameter)?,
@@ -74,9 +90,8 @@ pub async fn set_discoverable(
         filter_policy,
         local_name.unwrap_or(&[]),
         service_uuid_bytes.unwrap_or(&[]),
-        // slave_conn_interval_min/max (use default)
-        stm32wb_hci::aci::durations::PreferredConnInterval::OMITTED,
-        stm32wb_hci::aci::durations::PreferredConnInterval::OMITTED,
+        conn_min,
+        conn_max,
     )
     .map_err(|_| BleError::InvalidParameter)?;
 

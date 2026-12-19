@@ -116,6 +116,8 @@ pub(crate) async fn configure(
             params.filter_policy as u8,
             local_name,
             service_uuid_bytes,
+            params.conn_interval_min,
+            params.conn_interval_max,
         )
         .await?;
 

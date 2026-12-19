@@ -20,7 +20,7 @@ use crate::Runtime;
 use crate::platform::Platform;
 use crate::wba::host_if::{MAX_BLE_PKT_SIZE, TASK_BLE_HOST_MASK, TASK_LINK_LAYER_MASK, TASK_PRIO_BLE_HOST};
 use crate::wba::linklayer_plat::{EVENT_CHANNEL, PLATFORM, run_radio_high_isr, run_radio_sw_low_isr};
-use crate::wba::ll_sys::init_ble_stack;
+use crate::wba::ll_sys::{BleStackBuffers, BleStackConfig, init_ble_stack, init_ble_stack_with_config};
 use crate::wba::util_seq;
 
 /// High interrupt handler.
@@ -103,8 +103,35 @@ impl<'d> Controller<'d> {
     pub async fn new(
         platform: &'static Platform,
         runtime: &'d mut Runtime,
+        irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RADIO, HighInterruptHandler>
+        + interrupt::typelevel::Binding<interrupt::typelevel::HASH, LowInterruptHandler>,
+    ) -> Result<Self, ()> {
+        Self::new_inner(platform, runtime, irq, None).await
+    }
+
+    /// Create a new BLE instance with a custom [`BleStackConfig`] and
+    /// caller-provided [`BleStackBuffers`].
+    ///
+    /// Allocate `buffers` with [`crate::ble_stack_buffers!`]. Applications that
+    /// exclusively call this constructor (or `HCI::new_with_config`) let the
+    /// linker discard the default static BLE stack buffers.
+    pub async fn new_with_config(
+        platform: &'static Platform,
+        runtime: &'d mut Runtime,
+        irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RADIO, HighInterruptHandler>
+        + interrupt::typelevel::Binding<interrupt::typelevel::HASH, LowInterruptHandler>,
+        config: BleStackConfig,
+        buffers: BleStackBuffers,
+    ) -> Result<Self, ()> {
+        Self::new_inner(platform, runtime, irq, Some((config, buffers))).await
+    }
+
+    async fn new_inner(
+        platform: &'static Platform,
+        runtime: &'d mut Runtime,
         _irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RADIO, HighInterruptHandler>
         + interrupt::typelevel::Binding<interrupt::typelevel::HASH, LowInterruptHandler>,
+        custom: Option<(BleStackConfig, BleStackBuffers)>,
     ) -> Result<Self, ()> {
         // SAFETY: Safe IFF we have a runtime token
         let receiver = unsafe {
@@ -122,7 +149,11 @@ impl<'d> Controller<'d> {
         // 0. Initialize the BLE stack using BleStack_Init
         // This properly initializes the BLE host stack including memory management,
         // which is required before ll_intf_init can work properly.
-        init_ble_stack().map_err(|status| {
+        let init_res = match custom {
+            Some((config, buffers)) => init_ble_stack_with_config(&config, buffers),
+            None => init_ble_stack(),
+        };
+        init_res.map_err(|status| {
             error!("BLE stack initialization failed: 0x{:02X}", status);
             ()
         })?;

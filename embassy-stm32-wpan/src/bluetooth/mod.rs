@@ -65,7 +65,7 @@ use crate::bluetooth::hci::types::DtmPacketPayload;
 use crate::bluetooth::hci::{DtmRxPhy, DtmTxPhy, all_phys_from_raw, phy_mask_from_raw};
 use crate::bluetooth::security::{SecurityEvent, SecurityManager, from_vendor_event as security_from_vendor_event};
 use crate::controller::{Controller, ControllerAdapter};
-use crate::{HighInterruptHandler, LowInterruptHandler, Platform, Runtime};
+use crate::{BleStackBuffers, BleStackConfig, HighInterruptHandler, LowInterruptHandler, Platform, Runtime};
 
 trait SealedMode {}
 #[allow(private_bounds)]
@@ -126,9 +126,9 @@ impl Mode for Test {}
 /// ([`embassy_crypto::p256`]). The drivers are selected by the final binary,
 /// e.g. via the matching `embassy-crypto-*` features of `embassy-stm32` or via
 /// `embassy-crypto-rustcrypto`.
-pub struct HCI<'d, M: Mode> {
+pub struct HCI<'d, M: Mode, const MAX_CONNS: usize = MAX_CONNECTIONS> {
     controller: ControllerAdapter<'d>,
-    connections: ConnectionManager<MAX_CONNECTIONS>,
+    connections: ConnectionManager<MAX_CONNS>,
     is_advertising: bool,
     active_scan_proc: Option<ScanProcedure>,
     _mode: M,
@@ -181,6 +181,54 @@ impl<'d> HCI<'d, Normal> {
             .await
             .map_err(|_| BleError::InitializationFailed)?;
 
+        Self::finish_init(controller, gap_params).await
+    }
+
+    /// Like [`Self::new_with_gap_params`], but accepts a custom [`BleStackConfig`]
+    /// and caller-provided [`BleStackBuffers`] (from [`crate::ble_stack_buffers!`])
+    /// so applications can tune ATT MTU, GATT attribute/service counts, link count,
+    /// and other BLE stack parameters without modifying this crate.
+    pub async fn new_with_config(
+        platform: &'static Platform,
+        runtime: &'d mut Runtime,
+        irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RADIO, HighInterruptHandler>
+        + interrupt::typelevel::Binding<interrupt::typelevel::HASH, LowInterruptHandler>,
+        gap_params: GapInitParams,
+        stack_config: BleStackConfig,
+        buffers: BleStackBuffers,
+    ) -> Result<Self, BleError> {
+        Self::new_with_config_and_max_connections(platform, runtime, irq, gap_params, stack_config, buffers).await
+    }
+}
+
+impl<'d, const MAX_CONNS: usize> HCI<'d, Normal, MAX_CONNS> {
+    /// Like [`Self::new_with_config`], but lets the caller choose the capacity
+    /// `MAX_CONNS` of [`Self::connections`] (e.g. matching
+    /// [`BleStackConfig::num_link`], or `0` for observer/broadcaster-only apps).
+    pub async fn new_with_config_and_max_connections(
+        platform: &'static Platform,
+        runtime: &'d mut Runtime,
+        irq: impl interrupt::typelevel::Binding<interrupt::typelevel::RADIO, HighInterruptHandler>
+        + interrupt::typelevel::Binding<interrupt::typelevel::HASH, LowInterruptHandler>,
+        gap_params: GapInitParams,
+        stack_config: BleStackConfig,
+        buffers: BleStackBuffers,
+    ) -> Result<Self, BleError> {
+        if stack_config.num_link as usize > MAX_CONNS {
+            warn!(
+                "BleStackConfig::num_link ({}) exceeds HCI MAX_CONNS ({}); extra connections will not be tracked",
+                stack_config.num_link, MAX_CONNS
+            );
+        }
+
+        let controller = Controller::new_with_config(platform, runtime, irq, stack_config, buffers)
+            .await
+            .map_err(|_| BleError::InitializationFailed)?;
+
+        Self::finish_init(controller, gap_params).await
+    }
+
+    async fn finish_init(controller: Controller<'d>, gap_params: GapInitParams) -> Result<Self, BleError> {
         let mut this = Self {
             connections: ConnectionManager::new(),
             is_advertising: false,
@@ -470,12 +518,12 @@ impl<'d> HCI<'d, Normal> {
     // ===== Connection Management =====
 
     /// Get a reference to the connection manager
-    pub fn connections(&self) -> &ConnectionManager<MAX_CONNECTIONS> {
+    pub fn connections(&self) -> &ConnectionManager<MAX_CONNS> {
         &self.connections
     }
 
     /// Get a mutable reference to the connection manager
-    pub fn connections_mut(&mut self) -> &mut ConnectionManager<MAX_CONNECTIONS> {
+    pub fn connections_mut(&mut self) -> &mut ConnectionManager<MAX_CONNS> {
         &mut self.connections
     }
 
@@ -820,7 +868,7 @@ impl<'d> HCI<'d, Normal> {
 // Setting the random address and direction finding (CTE) need HCI commands
 // only the full BLE stack provides.
 #[cfg(feature = "ble-stack-full")]
-impl<'d> HCI<'d, Normal> {
+impl<'d, const MAX_CONNS: usize> HCI<'d, Normal, MAX_CONNS> {
     /// Set a random address for the device
     ///
     /// This must be called before advertising with `OwnAddressType::StaticRandom`.
@@ -937,7 +985,7 @@ impl<'d> HCI<'d, Normal> {
 // Scanning, central connections and GATT client: not available in the
 // peripheral-only stack.
 #[cfg(not(feature = "ble-stack-po"))]
-impl<'d> HCI<'d, Normal> {
+impl<'d, const MAX_CONNS: usize> HCI<'d, Normal, MAX_CONNS> {
     /// Initiate a connection to a peripheral device (Central role)
     ///
     /// This starts the connection process. The connection complete event
@@ -1239,7 +1287,7 @@ impl<'d> HCI<'d, Test> {
     }
 }
 
-impl<'d, M: Mode> HCI<'d, M> {
+impl<'d, M: Mode, const MAX_CONNS: usize> HCI<'d, M, MAX_CONNS> {
     /// Fully tear down the BLE stack and return the controller state.
     ///
     /// Terminates all connections, resets the HCI controller (which resets the radio

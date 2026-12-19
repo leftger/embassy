@@ -380,6 +380,8 @@ fn make_adv_params() -> AdvParams {
         filter_policy: AdvFilterPolicy::All,
         peer_addr: None,
         channel_map: 0x07,
+        conn_interval_min: None,
+        conn_interval_max: None,
         // Use set_discoverable + le_set_advertise_enable (undirected path can hang centrals).
         privacy_undirected: false,
     }
